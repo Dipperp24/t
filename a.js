@@ -581,8 +581,8 @@
         const prog = (qDiv.querySelector(".otp-item-view-prbar .text")?.textContent || "").trim();
         console.log("[OTP] " + prog + " " + qid + " (" + solved.source + ") ->", solved.fields.map((x) => x[1]).join(", "));
 
-        if (window.OTP_STOP_LAST && isLastQuestion(qDiv)) {
-          console.log("[OTP] Последний вопрос заполнен (OTP_STOP_LAST=true). Проверь и жми «Далее» вручную.");
+        if (!window.OTP_AUTO_FINISH && isLastQuestion(qDiv)) {
+          console.log("[OTP] Последний вопрос (" + prog + ") заполнен. Нажми «Далее» вручную для завершения теста.");
           break;
         }
 
