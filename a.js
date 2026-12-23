@@ -447,10 +447,114 @@
     return [null, null];
   }
 
-  function isLastQuestion(qDiv) {
+  function getProgress(qDiv) {
     const txt = (qDiv.querySelector(".otp-item-view-prbar .text")?.textContent || "").trim();
     const m = txt.match(/(\d+)\s*из\s*(\d+)/);
-    return !!(m && m[1] === m[2]);
+    return m ? { cur: +m[1], total: +m[2], text: txt } : { cur: 0, total: 0, text: txt };
+  }
+
+  function isLastQuestion(qDiv) {
+    const p = getProgress(qDiv);
+    return p.total > 0 && p.cur === p.total;
+  }
+
+  function buildWrongFields(qDiv, solvedFields) {
+    // 1. Radio: pick a different radio option
+    const radios = Array.from(qDiv.querySelectorAll('#d-q-ans-container input[type="radio"]')).filter((r) => r.name);
+    if (radios.length > 1) {
+      const correctVals = new Set(solvedFields.map(([, v]) => String(v)));
+      const wrongRadios = radios.filter((r) => !correctVals.has(r.value || "on"));
+      if (wrongRadios.length) {
+        const pick = wrongRadios[Math.floor(Math.random() * wrongRadios.length)];
+        return [[pick.name, pick.value || "on"]];
+      }
+    }
+
+    // 2. Checkbox: check a single wrong checkbox (gives 0 points)
+    const checks = Array.from(qDiv.querySelectorAll('#d-q-ans-container input[type="checkbox"]')).filter((c) => c.name);
+    if (checks.length > 1) {
+      const correctNames = new Set(solvedFields.map(([k]) => k));
+      const wrongChecks = checks.filter((c) => !correctNames.has(c.name));
+      if (wrongChecks.length) {
+        const pick = wrongChecks[Math.floor(Math.random() * wrongChecks.length)];
+        return [[pick.name, pick.value || "on"]];
+      }
+      // Fallback if all checkboxes are correct: pick only 1
+      return [[checks[0].name, checks[0].value || "on"]];
+    }
+
+    // 3. Fillinblank: pick a different non-zero option/value for every field
+    const fib = qDiv.querySelector(".fillinblank-contrainer");
+    if (fib && solvedFields.length) {
+      const wrongFields = [];
+      for (const [name, val] of solvedFields) {
+        const el = fib.querySelector('[name="' + CSS.escape(name) + '"]');
+        if (!el) return null;
+        if (el.tagName === "SELECT") {
+          const opts = Array.from(el.options).filter((o) => o.value && o.value !== "0" && o.value !== String(val));
+          if (!opts.length) return null;
+          wrongFields.push([name, opts[Math.floor(Math.random() * opts.length)].value]);
+        } else {
+          const s = String(val).trim();
+          wrongFields.push([name, s === "1" ? "2" : "1"]);
+        }
+      }
+      if (wrongFields.length) return wrongFields;
+    }
+
+    // 4. Text / numeric inputs: shift number well outside tolerance (keep integer if answer is integer)
+    const inputs = getTextInputs(qDiv);
+    if (inputs.length && solvedFields.length && !qDiv.querySelector(".ui-slider")) {
+      const wrongFields = [];
+      for (const [name, val] of solvedFields) {
+        const s = String(val).trim();
+        const num = Number(s.replace(",", "."));
+        if (s !== "" && Number.isFinite(num)) {
+          const isInt = !s.includes(".") && !s.includes(",");
+          let wrongNum;
+          if (isInt) {
+            wrongNum = num === 0 ? 2 : Math.round(num * 1.5) + (num >= 0 ? 2 : -2);
+            if (wrongNum === num) wrongNum = num + 3;
+          } else {
+            wrongNum = Math.round((num * 1.45 + (num >= 0 ? 0.37 : -0.37)) * 100) / 100;
+          }
+          wrongFields.push([name, fmtNum(wrongNum)]);
+        } else if (s.includes("/")) {
+          wrongFields.push([name, s === "1/3" ? "1/5" : "1/3"]);
+        } else {
+          wrongFields.push([name, s === "0" ? "1" : "0"]);
+        }
+      }
+      if (wrongFields.length) return wrongFields;
+    }
+
+    // Defer matching/sequencing/sliders to lighter questions
+    return null;
+  }
+
+  function initScorePlan(startCur, total) {
+    if (window.OTP_PERFECT) {
+      return { targetPct: 100, wantWrong: 0, plannedSlots: new Set(), madeWrong: 0, pendingDefer: 0 };
+    }
+    const lo = Math.max(0, Math.min(100, Number(window.OTP_TARGET_MIN ?? 70)));
+    const hi = Math.max(lo, Math.min(100, Number(window.OTP_TARGET_MAX ?? 90)));
+    // Aim inside the safe middle band of [lo, hi] so point-weight jitter stays inside [lo, hi]
+    const pad = (hi - lo) * 0.25;
+    const safeLo = lo + pad;
+    const safeHi = hi - pad;
+    const targetPct = safeLo + Math.random() * Math.max(0, safeHi - safeLo);
+    const n = total || 30;
+    const first = Math.max(1, startCur || 1);
+    const remaining = Math.max(0, n - first);
+    const wantWrong = remaining > 0 ? Math.max(1, Math.min(remaining, Math.round(remaining * (1 - targetPct / 100)))) : 0;
+    const pool = [];
+    for (let i = first; i < n; i++) pool.push(i);
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    const plannedSlots = new Set(pool.slice(0, wantWrong));
+    return { targetPct: Math.round(targetPct), wantWrong, plannedSlots, madeWrong: 0, pendingDefer: 0 };
   }
 
   async function postForm(form, extraFields) {
@@ -526,6 +630,7 @@
     console.log("[OTP] Старт автопрохождения. Остановка: otpStop()");
 
     let lastSubmittedQid = null;
+    let plan = window.__otpPlan || null;
 
     try {
       for (let step = 0; step < 120; step++) {
@@ -537,6 +642,7 @@
         const form = document.querySelector("#testform");
         if (!form) {
           console.log("[OTP] Форма #testform не найдена — тест завершён.");
+          window.__otpPlan = null;
           break;
         }
 
@@ -556,9 +662,8 @@
         const isChecked = !!qDiv.querySelector(".otp-item-rw-container");
         if (isChecked) {
           lastSubmittedQid = null;
-          console.warn("[OTP] Экран проверки на " + qid + " — переходим дальше.");
           if (!btnName) break;
-          await sleep(300);
+          await sleep(randMs());
           const res = await postForm(form, [[btnName, btnVal]]);
           if (!swapForm(res.html, res.url)) break;
           continue;
@@ -570,6 +675,15 @@
           break;
         }
 
+        const progObj = getProgress(qDiv);
+        if (!plan || (window.OTP_PERFECT && plan.wantWrong > 0)) {
+          plan = initScorePlan(progObj.cur, progObj.total || 30);
+          window.__otpPlan = plan;
+          if (plan.wantWrong > 0) {
+            console.log("[OTP] Цель: ~" + plan.targetPct + "% (запланировано ошибок: " + plan.wantWrong + " из " + (progObj.total || 30) + "). Для 100%: OTP_PERFECT=true");
+          }
+        }
+
         const solved = resolveAnswer(qDiv);
         if (!solved) {
           console.warn("[OTP] Не найден ответ для " + qid + ". Ответь вручную и нажми «Далее» — скрипт продолжится сам.");
@@ -577,12 +691,35 @@
           break;
         }
 
-        applyToDom(qDiv, solved.fields);
-        const prog = (qDiv.querySelector(".otp-item-view-prbar .text")?.textContent || "").trim();
-        console.log("[OTP] " + prog + " " + qid + " (" + solved.source + ") ->", solved.fields.map((x) => x[1]).join(", "));
+        let fieldsToSend = solved.fields;
+        let modeTag = solved.source;
+        const isLast = isLastQuestion(qDiv);
+        const shouldMiss =
+          !isLast &&
+          plan.madeWrong < plan.wantWrong &&
+          (plan.plannedSlots.has(progObj.cur) || plan.pendingDefer > 0);
 
-        if (!window.OTP_AUTO_FINISH && isLastQuestion(qDiv)) {
-          console.log("[OTP] Последний вопрос (" + prog + ") заполнен. Нажми «Далее» вручную для завершения теста.");
+        if (shouldMiss) {
+          const isHeavy = !!qDiv.querySelector(".matching-div, ul.sequencing-ul");
+          const wrongFields = isHeavy ? null : buildWrongFields(qDiv, solved.fields);
+          if (wrongFields) {
+            fieldsToSend = wrongFields;
+            plan.madeWrong += 1;
+            if (plan.plannedSlots.has(progObj.cur)) plan.plannedSlots.delete(progObj.cur);
+            else if (plan.pendingDefer > 0) plan.pendingDefer -= 1;
+            modeTag = "спец.ошибка " + plan.madeWrong + "/" + plan.wantWrong;
+          } else if (plan.plannedSlots.has(progObj.cur)) {
+            plan.plannedSlots.delete(progObj.cur);
+            plan.pendingDefer += 1;
+          }
+        }
+
+        applyToDom(qDiv, fieldsToSend);
+        console.log("[OTP] " + progObj.text + " " + qid + " (" + modeTag + ") ->", fieldsToSend.map((x) => x[1]).join(", "));
+
+        if (!window.OTP_AUTO_FINISH && isLast) {
+          console.log("[OTP] Последний вопрос (" + progObj.text + ") заполнен (ошибок сделано: " + plan.madeWrong + "). Нажми «Далее» вручную для завершения теста.");
+          window.__otpPlan = null;
           break;
         }
 
@@ -591,9 +728,10 @@
         if (window.__otpStopFlag) break;
 
         lastSubmittedQid = qid;
-        const res = await postForm(form, [...solved.fields, [btnName, btnVal]]);
+        const res = await postForm(form, [...fieldsToSend, [btnName, btnVal]]);
         if (!swapForm(res.html, res.url)) {
           console.log("[OTP] Финал! Переход на страницу результатов...");
+          window.__otpPlan = null;
           break;
         }
       }
