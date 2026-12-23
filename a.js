@@ -544,20 +544,22 @@
     return Math.max(0, max - got);
   }
 
-  function initScorePlan() {
+  function initScorePlan(totalQ) {
     if (window.OTP_PERFECT) {
-      return { budgetPts: 0, lostPts: 0, madeWrong: 0, countedQids: new Set() };
+      return { budgetPts: 0, lostPts: 0, madeWrong: 0, maxWrong: 0, countedQids: new Set() };
     }
     const lo = Math.max(0, Math.min(100, Number(window.OTP_TARGET_MIN ?? 70)));
     const hi = Math.max(lo, Math.min(100, Number(window.OTP_TARGET_MAX ?? 90)));
-    // Empirical MaxScore on this test: min=86, avg=110, max=137.
-    // Keep final lostPts safely between ceil(135*(1-hi/100)) and floor(86*(1-lo/100)) - 5 (overshoot margin).
-    const minBudget = Math.max(1, Math.ceil(135 * (1 - hi / 100)));
-    const maxSafe = Math.max(minBudget, Math.floor(86 * (1 - lo / 100)) - 5);
-    const capBudget = Math.min(maxSafe, Math.max(minBudget, Math.round(100 * (1 - (lo + hi) / 200)) - 2));
+    const n = totalQ || 30;
+    const scale = n / 30;
+    // Empirical MaxScore for 30 questions: min=86, avg=110, max=137 (scaled if totalQ != 30).
+    const minBudget = Math.max(1, Math.ceil(135 * scale * (1 - hi / 100)));
+    const maxSafe = Math.max(minBudget, Math.floor(86 * scale * (1 - lo / 100)) - 5);
+    const capBudget = Math.min(maxSafe, Math.max(minBudget, Math.round(100 * scale * (1 - (lo + hi) / 200)) - 2));
     const upper = Math.max(minBudget, Math.min(maxSafe, capBudget + 1));
     const budgetPts = minBudget + Math.floor(Math.random() * (upper - minBudget + 1));
-    return { budgetPts, lostPts: 0, madeWrong: 0, countedQids: new Set() };
+    const maxWrong = Math.max(1, Math.floor(n * 0.28));
+    return { budgetPts, lostPts: 0, madeWrong: 0, maxWrong, countedQids: new Set() };
   }
 
   async function postForm(form, extraFields) {
@@ -633,6 +635,7 @@
     console.log("[OTP] Старт автопрохождения. Остановка: otpStop()");
 
     let lastSubmittedQid = null;
+    let pendingIntentionalQid = null;
     let plan = window.__otpPlan || null;
 
     try {
@@ -654,6 +657,7 @@
 
         if (!qDiv) {
           lastSubmittedQid = null;
+          pendingIntentionalQid = null;
           if (!btnName) break;
           await sleep(250);
           const res = await postForm(form, [[btnName, btnVal]]);
@@ -662,11 +666,13 @@
         }
 
         const qid = qDiv.id || "unknown";
+        const progObj = getProgress(qDiv);
         const isChecked = !!qDiv.querySelector(".otp-item-rw-container");
         if (isChecked) {
           lastSubmittedQid = null;
+          if (pendingIntentionalQid === qid) pendingIntentionalQid = null;
           if (!plan) {
-            plan = initScorePlan();
+            plan = initScorePlan(progObj.total || 30);
             window.__otpPlan = plan;
           }
           if (!plan.countedQids.has(qid)) {
@@ -686,16 +692,25 @@
 
         if (qid === lastSubmittedQid) {
           console.warn("[OTP] Сервер не принял ответ на " + qid + " (повтор). Дозаполни вручную и нажми «Далее» — скрипт продолжится сам.");
+          pendingIntentionalQid = null;
           attachManualResume(form);
           break;
         }
 
-        const progObj = getProgress(qDiv);
+        // If an intentional mistake jumped straight to the next question (immediate feedback disabled),
+        // credit conservative 3.5 pts so the budget still stops cleanly at ~4-5 mistakes.
+        if (pendingIntentionalQid && pendingIntentionalQid !== qid && plan && !plan.countedQids.has(pendingIntentionalQid)) {
+          plan.countedQids.add(pendingIntentionalQid);
+          plan.lostPts += 3.5;
+          console.log("[OTP] Режим без экрана проверки: учтено -3.5 б. за " + pendingIntentionalQid + " (всего потерь: " + plan.lostPts + "/" + plan.budgetPts + " б.)");
+          pendingIntentionalQid = null;
+        }
+
         if (!plan || (window.OTP_PERFECT && plan.budgetPts > 0)) {
-          plan = initScorePlan();
+          plan = initScorePlan(progObj.total || 30);
           window.__otpPlan = plan;
           if (plan.budgetPts > 0) {
-            console.log("[OTP] Режим 70-90%: бюджет потерь " + plan.budgetPts + " б. (контроль по реальным баллам). Для 100%: OTP_PERFECT=true");
+            console.log("[OTP] Режим 70-90%: бюджет потерь " + plan.budgetPts + " б. (вопросов: " + (progObj.total || 30) + "). Для 100%: OTP_PERFECT=true");
           }
         }
 
@@ -708,9 +723,10 @@
 
         let fieldsToSend = solved.fields;
         let modeTag = solved.source;
+        let isIntentional = false;
         const isLast = isLastQuestion(qDiv);
         const remPts = plan.budgetPts - plan.lostPts;
-        if (!isLast && remPts > 0) {
+        if (!isLast && remPts > 0 && plan.madeWrong < plan.maxWrong) {
           const isHeavy = !!qDiv.querySelector(".matching-div, ul.sequencing-ul, .ui-slider");
           if (!isHeavy) {
             const totalQ = progObj.total || 30;
@@ -722,6 +738,7 @@
               if (wrongFields) {
                 fieldsToSend = wrongFields;
                 plan.madeWrong += 1;
+                isIntentional = true;
                 modeTag = "спец.ошибка #" + plan.madeWrong + " (потери " + plan.lostPts + "/" + plan.budgetPts + " б.)";
               }
             }
@@ -742,6 +759,7 @@
         if (window.__otpStopFlag) break;
 
         lastSubmittedQid = qid;
+        pendingIntentionalQid = isIntentional ? qid : null;
         const res = await postForm(form, [...fieldsToSend, [btnName, btnVal]]);
         if (!swapForm(res.html, res.url)) {
           console.log("[OTP] Финал! Переход на страницу результатов...");
