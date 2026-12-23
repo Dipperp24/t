@@ -282,17 +282,17 @@
         const queue = pairMap.get(txt);
         if (!queue || !queue.length) return null;
         const ansLabel = queue.shift();
-        if (ansLabel.toLowerCase() === "нет соответствий") {
-          fields.push([sel.name, "0"]);
-        } else if (hasLst2) {
+        if (hasLst2) {
           const num = lst2TextToNum.get(ansLabel) || ansLabel;
           const opt = Array.from(sel.options).find((o) => o.textContent.trim() === num);
-          if (!opt) return null;
-          fields.push([sel.name, opt.value]);
+          if (opt) fields.push([sel.name, opt.value]);
+          else if (ansLabel.toLowerCase() === "нет соответствий") fields.push([sel.name, "0"]);
+          else return null;
         } else {
           const opt = Array.from(sel.options).find((o) => o.textContent.replace(/\s+/g, " ").trim() === ansLabel);
-          if (!opt) return null;
-          fields.push([sel.name, opt.value]);
+          if (opt) fields.push([sel.name, opt.value]);
+          else if (ansLabel.toLowerCase() === "нет соответствий") fields.push([sel.name, "0"]);
+          else return null;
         }
       }
       return fields.length ? fields : null;
@@ -316,6 +316,36 @@
     }
 
     return null;
+  }
+
+  function findMatchingNoMatchValue(qDiv, sel) {
+    let noMatchNum = null;
+    qDiv.querySelectorAll(".matching-div .lst2 table tr").forEach((tr) => {
+      const numTd = tr.querySelector("td.td-number");
+      const other = Array.from(tr.querySelectorAll("td")).find((td) => td !== numTd);
+      if (numTd && other && cleanText(other).toLowerCase() === "нет соответствий") {
+        noMatchNum = numTd.textContent.trim();
+      }
+    });
+    if (!noMatchNum) {
+      qDiv.querySelectorAll(".matching-div .lst2 li").forEach((li) => {
+        const n = li.querySelector(".num"), t = li.querySelector(".txt");
+        if (n && t && cleanText(t).toLowerCase() === "нет соответствий") {
+          noMatchNum = n.textContent.trim();
+        }
+      });
+    }
+    if (noMatchNum && sel && sel.tagName === "SELECT") {
+      const opt = Array.from(sel.options).find((o) => o.textContent.trim() === noMatchNum);
+      if (opt && opt.value && opt.value !== "0") return opt.value;
+    }
+    if (sel && sel.tagName === "SELECT") {
+      const opt = Array.from(sel.options).find(
+        (o) => o.textContent.replace(/\s+/g, " ").trim().toLowerCase() === "нет соответствий"
+      );
+      if (opt && opt.value && opt.value !== "0") return opt.value;
+    }
+    return "0";
   }
 
   function resolveAnswer(qDiv) {
@@ -353,13 +383,18 @@
       } else {
         const fields = [];
         let matchedAll = true;
-        for (const [k, val] of Object.entries(payload)) {
+        for (const [k, rawVal] of Object.entries(payload)) {
           const fullName = "t_ans_" + k;
           const el =
             qDiv.querySelector('[name="' + fullName + '"]') ||
             qDiv.querySelector('[name="' + k + '"]');
-          if (el) fields.push([el.name, String(val)]);
-          else matchedAll = false;
+          if (el) {
+            let val = String(rawVal);
+            if (tc === "m" && val === "0") {
+              val = findMatchingNoMatchValue(qDiv, el);
+            }
+            fields.push([el.name, val]);
+          } else matchedAll = false;
         }
         if (matchedAll && fields.length > 0) {
           return { source: "id", fields };
@@ -490,6 +525,8 @@
     window.__otpStopFlag = false;
     console.log("[OTP] Старт автопрохождения. Остановка: otpStop()");
 
+    let lastSubmittedQid = null;
+
     try {
       for (let step = 0; step < 120; step++) {
         if (window.__otpStopFlag) {
@@ -507,6 +544,7 @@
         const qDiv = form.querySelector(".otp-item-view-question");
 
         if (!qDiv) {
+          lastSubmittedQid = null;
           if (!btnName) break;
           await sleep(250);
           const res = await postForm(form, [[btnName, btnVal]]);
@@ -517,12 +555,19 @@
         const qid = qDiv.id || "unknown";
         const isChecked = !!qDiv.querySelector(".otp-item-rw-container");
         if (isChecked) {
+          lastSubmittedQid = null;
           console.warn("[OTP] Экран проверки на " + qid + " — переходим дальше.");
           if (!btnName) break;
           await sleep(300);
           const res = await postForm(form, [[btnName, btnVal]]);
           if (!swapForm(res.html, res.url)) break;
           continue;
+        }
+
+        if (qid === lastSubmittedQid) {
+          console.warn("[OTP] Сервер не принял ответ на " + qid + " (повтор). Дозаполни вручную и нажми «Далее» — скрипт продолжится сам.");
+          attachManualResume(form);
+          break;
         }
 
         const solved = resolveAnswer(qDiv);
@@ -545,6 +590,7 @@
         await sleep(randMs());
         if (window.__otpStopFlag) break;
 
+        lastSubmittedQid = qid;
         const res = await postForm(form, [...solved.fields, [btnName, btnVal]]);
         if (!swapForm(res.html, res.url)) {
           console.log("[OTP] Финал! Переход на страницу результатов...");
